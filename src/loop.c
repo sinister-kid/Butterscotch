@@ -1072,7 +1072,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // handlers (obj_inventory calls exit_game, which saves game + settings).
                 // Skip if game_end() already fired it (runner->shouldExit was set there).
                 if (shouldWindowClose && !runner->shouldExit) {
-                    Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_END_OF_GAME);
+                    Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_GAME_END);
                 }
                 actuallyShuttingDown = true;
                 break;

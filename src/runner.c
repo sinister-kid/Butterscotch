@@ -275,7 +275,7 @@ const char* Runner_getEventName(int32_t eventType, int32_t eventSubtype) {
             switch (eventSubtype) {
                 case OTHER_OUTSIDE_ROOM:    return "OutsideRoom";
                 case OTHER_GAME_START:      return "GameStart";
-                case OTHER_END_OF_GAME:      return "EndOfGame";
+                case OTHER_GAME_END:        return "GameEnd";
                 case OTHER_ROOM_START:      return "RoomStart";
                 case OTHER_ROOM_END:        return "RoomEnd";
                 case OTHER_NO_MORE_LIVES:   return "NoMoreLives";
@@ -468,7 +468,7 @@ void Runner_executeEvent(Runner* runner, Instance* instance, int32_t eventType, 
 
 // Events that GameMaker routes through the per-object obj_has_event table instead of Perform_Event_All.
 static bool eventUsesPerObjectDispatch(int32_t eventType, int32_t eventSubtype) {
-    if (eventType == EVENT_OTHER && eventSubtype == OTHER_END_OF_GAME) return true;
+    if (eventType == EVENT_OTHER && eventSubtype == OTHER_GAME_END) return true;
     return eventType == EVENT_STEP || eventType == EVENT_ALARM || eventType == EVENT_KEYBOARD || eventType == EVENT_KEYPRESS || eventType == EVENT_KEYRELEASE;
 }
 
