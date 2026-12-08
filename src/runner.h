@@ -77,6 +77,7 @@
 // ===[ Other Sub-event Constants ]===
 #define OTHER_OUTSIDE_ROOM   0
 #define OTHER_GAME_START     2
+#define OTHER_END_OF_GAME    3
 #define OTHER_ROOM_START     4
 #define OTHER_ROOM_END       5
 #define OTHER_NO_MORE_LIVES  6
@@ -763,6 +764,8 @@ struct Runner {
     void (*setWindowSize)(int32_t width, int32_t height);
     bool (*getWindowPosition)(int32_t* outX, int32_t* outY);
     void (*setWindowPosition)(int32_t x, int32_t y);
+    bool (*getDisplaySize)(int32_t* outW, int32_t* outH);
+    void (*setVSync)(bool enabled);
     bool (*windowHasFocus)(void);
     bool (*getWindowFullscreen)(void);
     void (*setWindowFullscreen)(bool fullscreen);

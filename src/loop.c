@@ -30,6 +30,7 @@
 #endif
 
 #include "runner_keyboard.h"
+#include "ini.h"
 #include "runner.h"
 #include "input_recording.h"
 #include "debug_overlay.h"
@@ -996,6 +997,10 @@ int loop(CommandLineArgs args, const char *argv0) {
         runner->setWindowSize = platformSetWindowSize;
         runner->getWindowSize = platformGetWindowSize;
         runner->setWindowTitle = platformSetWindowTitle;
+        runner->getWindowPosition = platformGetWindowPosition;
+        runner->setWindowPosition = platformSetWindowPosition;
+        runner->getDisplaySize = platformGetDisplaySize;
+        runner->setVSync = platformSetVSync;
         Runner_setGameArgs(runner, currentGameArgs, (int32_t) arrlen(currentGameArgs));
         platformInitFunctions(runner);
 
@@ -1062,6 +1067,13 @@ int loop(CommandLineArgs args, const char *argv0) {
         bool shouldWindowClose = false;
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
+                // GameMaker fires the "End of Game" event (Other_3) when the game ends,
+                // including when the player closes the window. This triggers the game's own
+                // handlers (obj_inventory calls exit_game, which saves game + settings).
+                // Skip if game_end() already fired it (runner->shouldExit was set there).
+                if (shouldWindowClose && !runner->shouldExit) {
+                    Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_END_OF_GAME);
+                }
                 actuallyShuttingDown = true;
                 break;
             }

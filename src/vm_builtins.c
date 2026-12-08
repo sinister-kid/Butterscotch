@@ -74,6 +74,8 @@
 #define DS_TYPE_GRID 5
 #define DS_TYPE_PRIORITY 6
 
+static bool dsPriorityValuesEqual(RValue a, RValue b);
+
 // ===[ STUBS MACROS ]===
 
 #define STUB_RETURN_ZERO(name) \
@@ -2584,14 +2586,15 @@ static RValue builtin_string_trim_start(VMContext* ctx, RValue* args, int32_t ar
 }
 
 static RValue builtin_string_copy(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("string_copy", 3, RValue_makeOwnedString(safeStrdup("")));
-    int32_t len = RValue_toInt32(args[2]);
-    if (0 >= len) {
-        return RValue_makeOwnedString(safeStrdup(""));
-    }
+    REQUIRE_ARGC_AT_LEAST("string_copy", 2, RValue_makeOwnedString(safeStrdup("")));
 
     char* str = RValue_toString(args[0], ctx->runner->dataWin);
     int32_t pos = RValue_toInt32(args[1]) - 1; // GMS is 1-based
+    int32_t len = (argCount >= 3) ? RValue_toInt32(args[2]) : (int32_t) strlen(str);
+    if (0 >= len) {
+        free(str);
+        return RValue_makeOwnedString(safeStrdup(""));
+    }
     int32_t strLen = (int32_t) strlen(str);
 
     if (0 > pos) pos = 0;
@@ -4868,39 +4871,60 @@ static RValue builtin_script_execute(VMContext* ctx, RValue* args, int32_t argCo
     } else
 #endif
     {
-        // Numeric script/function index
+        // Numeric script/function index - treat as SCPT index
         int32_t rawArg = RValue_toInt32(args[0]);
         codeId = -1;
 
+        // Fallback: treat as SCPT index
+        if (0 > rawArg || (uint32_t) rawArg >= ctx->dataWin->scpt.count) {
 #if IS_WAD17_OR_HIGHER_ENABLED
-        // In GMS 2.3+, "scriptName" in source code is compiled as a FUNC-table index (same as builtin_method). Resolve funcIdx -> codeIndex via codeIndexByName
-        if (DataWin_isVersionAtLeast(ctx->dataWin, 2, 3, 0, 0) && rawArg >= 0 && ctx->dataWin->func.functionCount > (uint32_t) rawArg) {
-            const char* funcName = ctx->dataWin->func.functions[rawArg].name;
-            if (funcName != nullptr) {
-                ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
-                if (idx >= 0) {
-                    codeId = ctx->codeIndexByName[idx].value;
-                } else {
-                    // Not a user script - might be a builtin function reference
-                    ptrdiff_t bidx = shgeti(ctx->builtinMap, (char*) funcName);
-                    if (bidx >= 0) {
-                        BuiltinFunc bf = ctx->builtinMap[bidx].value;
-                        RValue* scriptArgs = (argCount > 1) ? &args[1] : nullptr;
-                        return bf(ctx, scriptArgs, argCount - 1);
+            // Not a valid SCPT index - might be a FUNC index passed directly
+            if (DataWin_isVersionAtLeast(ctx->dataWin, 2, 3, 0, 0) && rawArg >= 0 && ctx->dataWin->func.functionCount > (uint32_t) rawArg) {
+                const char* funcName = ctx->dataWin->func.functions[rawArg].name;
+                if (funcName != nullptr) {
+                    ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
+                    if (idx >= 0) {
+                        codeId = ctx->codeIndexByName[idx].value;
+                    } else {
+                        // Not a user script - might be a builtin function reference
+                        ptrdiff_t bidx = shgeti(ctx->builtinMap, (char*) funcName);
+                        if (bidx >= 0) {
+                            BuiltinFunc bf = ctx->builtinMap[bidx].value;
+                            RValue* scriptArgs = (argCount > 1) ? &args[1] : nullptr;
+                            return bf(ctx, scriptArgs, argCount - 1);
+                        }
+                    }
+                }
+            }
+#endif
+            if (0 > codeId) {
+                logWarn("VM: script_execute - invalid script index %d\n", rawArg);
+                return RValue_makeUndefined();
+            }
+        } else {
+            codeId = ctx->dataWin->scpt.scripts[rawArg].codeId;
+            // In GMS 2.3+, SCPT entries point to the global script wrapper (gml_GlobalScript_foo).
+            // The actual function body is in a separate code entry (gml_Script_foo).
+            // Resolve the wrapper -> body mapping via codeIndexByName.
+            if (DataWin_isVersionAtLeast(ctx->dataWin, 2, 3, 0, 0) && codeId >= 0 && (uint32_t) codeId < ctx->dataWin->code.count) {
+                const char* codeName = ctx->dataWin->code.entries[codeId].name;
+                if (codeName != nullptr && strncmp(codeName, "gml_GlobalScript_", 17) == 0) {
+                    const char* bareName = codeName + 17;
+                    // Look up gml_Script_bareName
+                    char scriptName[256];
+                    snprintf(scriptName, sizeof(scriptName), "gml_Script_%s", bareName);
+                    ptrdiff_t idx = shgeti(ctx->codeIndexByName, scriptName);
+                    if (idx >= 0) {
+                        codeId = ctx->codeIndexByName[idx].value;
                     }
                 }
             }
         }
-#endif
+    }
 
-        // Fallback: treat as SCPT index (BC16 and earlier, or when FUNC lookup failed)
-        if (0 > codeId) {
-            if (0 > rawArg || (uint32_t) rawArg >= ctx->dataWin->scpt.count) {
-                logWarn("VM: script_execute - invalid script index %d\n", rawArg);
-                return RValue_makeUndefined();
-            }
-            codeId = ctx->dataWin->scpt.scripts[rawArg].codeId;
-        }
+    if (0 > codeId || ctx->dataWin->code.count <= (uint32_t) codeId) {
+        logWarn("VM: script_execute - invalid codeId %d\n", codeId);
+        return RValue_makeUndefined();
     }
 
     if (0 > codeId || ctx->dataWin->code.count <= (uint32_t) codeId) {
@@ -5314,6 +5338,28 @@ static RValue builtin_ds_map_find_next(VMContext* ctx, RValue* args, int32_t arg
     return RValue_makeOwnedString(safeStrdup((*mapPtr)[idx + 1].key));
 }
 
+static RValue builtin_ds_map_find_last(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_find_last", 1, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    DsMapEntry** mapPtr = dsMapGet(runner, id);
+    if (mapPtr == nullptr || shlen(*mapPtr) == 0) return RValue_makeUndefined();
+    ptrdiff_t last = shlen(*mapPtr) - 1;
+    return RValue_makeOwnedString(safeStrdup((*mapPtr)[last].key));
+}
+
+static RValue builtin_ds_map_find_previous(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_find_previous", 2, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    DsMapEntry** mapPtr = dsMapGet(runner, id);
+    if (mapPtr == nullptr || shlen(*mapPtr) == 0) return RValue_makeUndefined();
+
+    ptrdiff_t idx = getValueIndexInMap(mapPtr, args[1], ctx->runner->dataWin);
+    if (idx <= 0) return RValue_makeUndefined();
+    return RValue_makeOwnedString(safeStrdup((*mapPtr)[idx - 1].key));
+}
+
 static RValue builtin_ds_map_size(VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("ds_map_size", 1, RValue_makeReal(0.0));
     Runner* runner = ctx->runner;
@@ -5428,19 +5474,6 @@ static RValue builtin_ds_list_add(VMContext* ctx, RValue* args, int32_t argCount
     // ds_list_add can take multiple values after the list id
     repeat(argCount - 1, i) {
         arrput(list->items, RValue_makeIndependent(args[i + 1]));
-    }
-    return RValue_makeUndefined();
-}
-
-static RValue builtin_ds_list_set(VMContext* ctx, RValue* args, int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("ds_list_set", 3, RValue_makeUndefined());
-    Runner* runner = ctx->runner;
-    int32_t id = RValue_toInt32(args[0]);
-    int32_t pos = RValue_toInt32(args[1]);
-    DsList* list = dsListGet(runner, id);
-    if (list == nullptr) return RValue_makeUndefined();
-    if (pos >= 0 && pos < arrlen(list->items)) {
-        list->items[pos] = RValue_makeIndependent(args[2]);
     }
     return RValue_makeUndefined();
 }
@@ -5921,11 +5954,61 @@ static RValue builtin_ds_list_replace(VMContext* ctx, RValue* args, MAYBE_UNUSED
     return RValue_makeUndefined();
 }
 
+static RValue builtin_ds_list_set(VMContext* ctx, RValue* args, int32_t argCount) {
+    // ds_list_set(id, index, val) — like ds_list_replace but grows the list if needed.
+    // GameMaker pads intermediate positions with 0.
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    int32_t pos = RValue_toInt32(args[1]);
+    DsList* list = dsListGet(runner, id);
+    if (list == nullptr) return RValue_makeUndefined();
+    if (0 > pos) return RValue_makeUndefined();
+    int32_t len = (int32_t) arrlen(list->items);
+    if (pos >= len) {
+        // Grow the list, padding with 0 up to the requested index.
+        for (int32_t i = len; i <= pos; i++) {
+            arrput(list->items, RValue_makeReal(0.0));
+        }
+    }
+    RValue_free(&list->items[pos]);
+    list->items[pos] = RValue_makeIndependent(args[2]);
+    return RValue_makeUndefined();
+}
+
 // ===[ DS_GRID FUNCTIONS ]===
 static DsGrid* dsGridGet(Runner* runner, int32_t id) {
     if (0 > id || id >= (int32_t) arrlen(runner->dsGridPool)) return nullptr;
     if (runner->dsGridPool[id].freed) return nullptr;
     return &runner->dsGridPool[id];
+}
+
+// GameMaker floors non-integer DS grid cell indices (see the DS Grids overview), while a
+// plain int cast truncates toward zero and would wrongly map e.g. -0.5 onto cell 0.
+static int32_t dsGridFloorInt(RValue val) {
+    GMLReal real = RValue_toReal(val);
+    return (int32_t) GMLReal_floor(real);
+}
+
+// A DS grid created with ds_grid_create has all elements set to 0 (and ds_grid_resize gives
+// newly added cells "a base value of 0"), so cells are initialised to real 0 rather than
+// left as undefined by a bare calloc.
+static RValue* dsGridAllocItems(size_t count) {
+    if (count == 0) return nullptr;
+    RValue* items = (RValue *)safeCalloc(count, sizeof(RValue));
+    repeat(count, i) {
+        items[i] = RValue_makeReal(0);
+    }
+    return items;
+}
+
+// Frees every cell value plus the backing array, leaving the slot's items pointer null.
+static void dsGridFreeItems(DsGrid* grid) {
+    size_t count = (size_t) grid->width * (size_t) grid->height;
+    repeat(count, i) {
+        RValue_free(&grid->items[i]);
+    }
+    free(grid->items);
+    grid->items = nullptr;
 }
 
 static RValue builtin_ds_grid_create(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -5947,7 +6030,7 @@ static RValue builtin_ds_grid_create(VMContext* ctx, MAYBE_UNUSED RValue* args, 
             runner->dsGridPool[i].freed = false;
             runner->dsGridPool[i].width = width;
             runner->dsGridPool[i].height = height;
-            runner->dsGridPool[i].items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+            runner->dsGridPool[i].items = dsGridAllocItems(count);
             return RValue_makeReal(i);
         }
     }
@@ -5955,7 +6038,7 @@ static RValue builtin_ds_grid_create(VMContext* ctx, MAYBE_UNUSED RValue* args, 
     DsGrid newGrid = {0};
     newGrid.width = width;
     newGrid.height = height;
-    newGrid.items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+    newGrid.items = dsGridAllocItems(count);
     int32_t id = poolSize;
     arrput(runner->dsGridPool, newGrid);
     return RValue_makeReal(id);
@@ -5966,12 +6049,7 @@ static RValue builtin_ds_grid_destroy(VMContext* ctx, MAYBE_UNUSED RValue* args,
 
     DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
     if (grid == nullptr) return RValue_makeUndefined();
-    size_t count = (size_t) grid->width * (size_t) grid->height;
-    repeat(count, i) {
-        RValue_free(&grid->items[i]);
-    }
-    free(grid->items);
-    grid->items = nullptr;
+    dsGridFreeItems(grid);
     grid->width = 0;
     grid->height = 0;
     grid->freed = true;
@@ -6026,8 +6104,8 @@ static RValue builtin_ds_grid_set(VMContext* ctx, MAYBE_UNUSED RValue* args, MAY
 
     DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
     if (grid == nullptr) return RValue_makeUndefined();
-    int32_t x = RValue_toInt32(args[1]);
-    int32_t y = RValue_toInt32(args[2]);
+    int32_t x = dsGridFloorInt(args[1]);
+    int32_t y = dsGridFloorInt(args[2]);
 
     if (0 > x || 0 > y || x >= grid->width || y >= grid->height)
         return RValue_makeUndefined();
@@ -6044,8 +6122,8 @@ static RValue builtin_ds_grid_get(VMContext* ctx, MAYBE_UNUSED RValue* args, MAY
 
     DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
     if (grid == nullptr) return RValue_makeUndefined();
-    int32_t x = RValue_toInt32(args[1]);
-    int32_t y = RValue_toInt32(args[2]);
+    int32_t x = dsGridFloorInt(args[1]);
+    int32_t y = dsGridFloorInt(args[2]);
 
     if (0 > x || 0 > y || x >= grid->width || y >= grid->height)
         return RValue_makeUndefined();
@@ -6058,8 +6136,8 @@ static RValue builtin_ds_grid_add(VMContext* ctx, MAYBE_UNUSED RValue* args, MAY
 
     DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
     if (grid == nullptr) return RValue_makeUndefined();
-    int32_t x = RValue_toInt32(args[1]);
-    int32_t y = RValue_toInt32(args[2]);
+    int32_t x = dsGridFloorInt(args[1]);
+    int32_t y = dsGridFloorInt(args[2]);
 
     if (0 > x || 0 > y || x >= grid->width || y >= grid->height)
         return RValue_makeUndefined();
@@ -6096,7 +6174,7 @@ static RValue builtin_ds_grid_resize(VMContext* ctx, MAYBE_UNUSED RValue* args, 
     if (0 > height) height = 0;
 
     size_t count = (size_t) width * (size_t) height;
-    RValue* newGrid = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+    RValue* newGrid = dsGridAllocItems(count);
 
     int32_t copyWidth = width > grid->width ? grid->width : width;
     int32_t copyHeight = height > grid->height ? grid->height : height;
@@ -6123,27 +6201,6 @@ static RValue builtin_ds_grid_resize(VMContext* ctx, MAYBE_UNUSED RValue* args, 
     grid->items = newGrid;
     grid->width = width;
     grid->height = height;
-    return RValue_makeUndefined();
-}
-
-static RValue builtin_ds_grid_copy(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("ds_grid_copy", 2, RValue_makeUndefined());
-    DsGrid* dst = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
-    DsGrid* src = dsGridGet(ctx->runner, RValue_toInt32(args[1]));
-    if (dst == nullptr || src == nullptr || dst == src) return RValue_makeUndefined();
-    for (int32_t i = 0; i < dst->width * dst->height; i++) {
-        RValue_free(&dst->items[i]);
-    }
-    free(dst->items);
-    size_t count = (size_t)src->width * (size_t)src->height;
-    dst->width = src->width;
-    dst->height = src->height;
-    dst->items = count > 0 ? (RValue*)safeCalloc(count, sizeof(RValue)) : nullptr;
-    if (dst->items != nullptr) {
-        for (size_t i = 0; i < count; i++) {
-            dst->items[i] = RValue_makeIndependent(src->items[i]);
-        }
-    }
     return RValue_makeUndefined();
 }
 
@@ -6264,15 +6321,18 @@ static RValue dsGridReadNative(VMContext* ctx, DsGrid* grid, const char* hex) {
     if (s.error || 0 > width || 0 > height) { free(bytes); return RValue_makeBool(false); }
 
     size_t count = (size_t) width * (size_t) height;
-    RValue* items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+    RValue* items = dsGridAllocItems(count);
 
-    size_t i = 0;
-    for (i = 0; count > i && !s.error; i++) {
-        items[i] = dsStreamReadValue(ctx->dataWin, &s, version);
+    // Mirror of the native writer: values arrive column-by-column (x outer loop,
+    // y inner loop) and land in row-major storage [x + y * width].
+    for (int32_t x = 0; width > x && !s.error; x++) {
+        for (int32_t y = 0; height > y && !s.error; y++) {
+            items[x + (size_t) y * (size_t) width] = dsStreamReadValue(ctx->dataWin, &s, version);
+        }
     }
 
     if (s.error) {
-        for (size_t j = 0; count > j && j <= i; j++) {
+        repeat(count, j) {
             RValue_free(&items[j]);
         }
         free(items);
@@ -6280,7 +6340,7 @@ static RValue dsGridReadNative(VMContext* ctx, DsGrid* grid, const char* hex) {
         return RValue_makeBool(false);
     }
 
-    free(grid->items);
+    dsGridFreeItems(grid);
     grid->items = items;
     grid->width = width;
     grid->height = height;
@@ -6292,6 +6352,7 @@ static RValue dsGridReadJson(VMContext* ctx, DsGrid* grid, const char* json) {
     JsonValue* parsed = JsonReader_parse(json);
     if (parsed == nullptr) return RValue_makeBool(false);
 
+    bool loaded = false;
     if (parsed->type == JSON_OBJECT) {
         JsonValue* wJson = JsonReader_getJsonValueByKey(parsed, "width");
         JsonValue* hJson = JsonReader_getJsonValueByKey(parsed, "height");
@@ -6302,7 +6363,7 @@ static RValue dsGridReadJson(VMContext* ctx, DsGrid* grid, const char* json) {
             int32_t height = (int32_t) hJson->numberValue;
             if (0 <= width && 0 <= height) {
                 size_t count = (size_t) width * (size_t) height;
-                RValue* items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+                RValue* items = dsGridAllocItems(count);
                 int bodyLen = JsonReader_arrayLength(bodyJson);
                 repeat(bodyLen, i) {
                     if (count <= (size_t) i) break;
@@ -6310,16 +6371,17 @@ static RValue dsGridReadJson(VMContext* ctx, DsGrid* grid, const char* json) {
                     items[i] = RValue_makeIndependent(v);
                     RValue_free(&v);
                 }
-                free(grid->items);
+                dsGridFreeItems(grid);
                 grid->items = items;
                 grid->width = width;
                 grid->height = height;
+                loaded = true;
             }
         }
     }
 
     JsonReader_free(parsed);
-    return RValue_makeBool(true);
+    return RValue_makeBool(loaded);
 }
 
 static RValue builtin_ds_map_read(VMContext* ctx, RValue* args, int32_t argCount) {
@@ -6335,15 +6397,18 @@ static RValue builtin_ds_map_read(VMContext* ctx, RValue* args, int32_t argCount
 }
 
 static RValue builtin_ds_grid_read(VMContext* ctx, RValue* args, int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("ds_grid_read", 2, RValue_makeBool(false));
+    // The GML reference documents ds_grid_read as returning N/A, so every path yields
+    // undefined (the legacy=true format hint is implicit: the format is auto-detected).
+    REQUIRE_ARGC_AT_LEAST("ds_grid_read", 2, RValue_makeUndefined());
     Runner* runner = ctx->runner;
     DsGrid* grid = dsGridGet(runner, RValue_toInt32(args[0]));
-    if (grid == nullptr) return RValue_makeBool(false);
+    if (grid == nullptr) return RValue_makeUndefined();
     if (args[1].type != RVALUE_STRING || args[1].string == nullptr || args[1].string[0] == '\0') {
-        return RValue_makeBool(false);
+        return RValue_makeUndefined();
     }
-    if (args[1].string[0] == '{') return dsGridReadJson(ctx, grid, args[1].string);
-    return dsGridReadNative(ctx, grid, args[1].string);
+    if (args[1].string[0] == '{') dsGridReadJson(ctx, grid, args[1].string);
+    else dsGridReadNative(ctx, grid, args[1].string);
+    return RValue_makeUndefined();
 }
 
 static RValue builtin_ds_map_write(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -6374,11 +6439,379 @@ static RValue builtin_ds_grid_write(VMContext* ctx, RValue* args, MAYBE_UNUSED i
     dsStreamAppendU32(&buf, 603);
     dsStreamAppendU32(&buf, (uint32_t) grid->width);
     dsStreamAppendU32(&buf, (uint32_t) grid->height);
-    int32_t count = grid->width * grid->height;
-    repeat(count, i) {
-        dsStreamWriteValue(&buf, grid->items[i]);
+    // The native runner streams cells column-by-column (x outer loop, y inner loop)
+    // into row-major storage [x + y * width] - see GameMaker-HTML5 ds_grid.js.
+    for (int32_t x = 0; grid->width > x; x++) {
+        for (int32_t y = 0; grid->height > y; y++) {
+            dsStreamWriteValue(&buf, grid->items[x + (size_t) y * (size_t) grid->width]);
+        }
     }
     return dsStreamFinishToHexString(buf);
+}
+
+static RValue builtin_ds_grid_get_max(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_get_max", 5, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal maxVal = -1e308;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            GMLReal v = RValue_toReal(grid->items[x + y * grid->width]);
+            if (v > maxVal) maxVal = v;
+        }
+    }
+    return RValue_makeReal(maxVal);
+}
+
+static RValue builtin_ds_grid_get_min(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_get_min", 5, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal minVal = 1e308;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            GMLReal v = RValue_toReal(grid->items[x + y * grid->width]);
+            if (v < minVal) minVal = v;
+        }
+    }
+    return RValue_makeReal(minVal);
+}
+
+static RValue builtin_ds_grid_get_mean(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_get_mean", 5, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal sum = 0;
+    int32_t count = 0;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            sum += RValue_toReal(grid->items[x + y * grid->width]);
+            count++;
+        }
+    }
+    return count > 0 ? RValue_makeReal(sum / count) : RValue_makeReal(0);
+}
+
+static RValue builtin_ds_grid_get_sum(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_get_sum", 5, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal sum = 0;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            sum += RValue_toReal(grid->items[x + y * grid->width]);
+        }
+    }
+    return RValue_makeReal(sum);
+}
+
+static RValue builtin_ds_grid_set_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_set_region", 6, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            RValue* slot = &grid->items[x + y * grid->width];
+            RValue_free(slot);
+            *slot = RValue_makeIndependent(args[5]);
+        }
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_clear(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_clear", 2, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t count = grid->width * grid->height;
+    for (int32_t i = 0; i < count; i++) {
+        RValue_free(&grid->items[i]);
+        grid->items[i] = RValue_makeIndependent(args[1]);
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_copy(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_copy", 2, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    DsGrid* dst = dsGridGet(runner, RValue_toInt32(args[0]));
+    DsGrid* src = dsGridGet(runner, RValue_toInt32(args[1]));
+    if (dst == nullptr || src == nullptr) return RValue_makeUndefined();
+    if (dst == src) return RValue_makeUndefined();
+    // Grid backing arrays are plain malloc/free blocks (see dsGridAllocItems), so free the
+    // cells and the array directly instead of via the stb_ds array helpers.
+    int32_t dstCount = dst->width * dst->height;
+    repeat(dstCount, i) RValue_free(&dst->items[i]);
+    free(dst->items);
+    dst->width = src->width;
+    dst->height = src->height;
+    int32_t srcCount = src->width * src->height;
+    dst->items = dsGridAllocItems((size_t) srcCount);
+    repeat(srcCount, i) dst->items[i] = RValue_makeIndependent(src->items[i]);
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_shuffle(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_shuffle", 1, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t count = grid->width * grid->height;
+    for (int32_t i = count - 1; i > 0; i--) {
+        uint32_t j = Random_nextUInt32(&ctx->runner->random) % (i + 1);
+        RValue tmp = grid->items[i];
+        grid->items[i] = grid->items[j];
+        grid->items[j] = tmp;
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_multiply(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_multiply", 4, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x = dsGridFloorInt(args[1]);
+    int32_t y = dsGridFloorInt(args[2]);
+    if (x < 0 || y < 0 || x >= grid->width || y >= grid->height) return RValue_makeUndefined();
+    RValue* slot = &grid->items[x + y * grid->width];
+    GMLReal prod = RValue_toReal(*slot) * RValue_toReal(args[3]);
+    RValue_free(slot);
+    *slot = RValue_makeReal(prod);
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_add_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_add_region", 6, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]), y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]), y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal val = RValue_toReal(args[5]);
+    for (int32_t y = y1; y <= y2; y++)
+        for (int32_t x = x1; x <= x2; x++) {
+            RValue* slot = &grid->items[x + y * grid->width];
+            GMLReal sum = RValue_toReal(*slot) + val;
+            RValue_free(slot);
+            *slot = RValue_makeReal(sum);
+        }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_multiply_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_multiply_region", 6, RValue_makeUndefined());
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x1 = dsGridFloorInt(args[1]), y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]), y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    GMLReal val = RValue_toReal(args[5]);
+    for (int32_t y = y1; y <= y2; y++)
+        for (int32_t x = x1; x <= x2; x++) {
+            RValue* slot = &grid->items[x + y * grid->width];
+            GMLReal prod = RValue_toReal(*slot) * val;
+            RValue_free(slot);
+            *slot = RValue_makeReal(prod);
+        }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_set_grid_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_set_grid_region", 8, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    DsGrid* dst = dsGridGet(runner, RValue_toInt32(args[0]));
+    DsGrid* src = dsGridGet(runner, RValue_toInt32(args[1]));
+    if (dst == nullptr || src == nullptr) return RValue_makeUndefined();
+    int32_t sx1 = dsGridFloorInt(args[2]), sy1 = dsGridFloorInt(args[3]);
+    int32_t sx2 = dsGridFloorInt(args[4]), sy2 = dsGridFloorInt(args[5]);
+    int32_t dx = dsGridFloorInt(args[6]), dy = dsGridFloorInt(args[7]);
+    if (sx1 > sx2) { int32_t t = sx1; sx1 = sx2; sx2 = t; }
+    if (sy1 > sy2) { int32_t t = sy1; sy1 = sy2; sy2 = t; }
+    for (int32_t sy = sy1; sy <= sy2; sy++) {
+        for (int32_t sx = sx1; sx <= sx2; sx++) {
+            int32_t ddx = dx + (sx - sx1), ddy = dy + (sy - sy1);
+            if (ddx < 0 || ddy < 0 || ddx >= dst->width || ddy >= dst->height) continue;
+            if (sx < 0 || sy < 0 || sx >= src->width || sy >= src->height) continue;
+            RValue* slot = &dst->items[ddx + ddy * dst->width];
+            RValue_free(slot);
+            *slot = RValue_makeIndependent(src->items[sx + sy * src->width]);
+        }
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_add_grid_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_add_grid_region", 8, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    DsGrid* dst = dsGridGet(runner, RValue_toInt32(args[0]));
+    DsGrid* src = dsGridGet(runner, RValue_toInt32(args[1]));
+    if (dst == nullptr || src == nullptr) return RValue_makeUndefined();
+    int32_t sx1 = dsGridFloorInt(args[2]), sy1 = dsGridFloorInt(args[3]);
+    int32_t sx2 = dsGridFloorInt(args[4]), sy2 = dsGridFloorInt(args[5]);
+    int32_t dx = dsGridFloorInt(args[6]), dy = dsGridFloorInt(args[7]);
+    if (sx1 > sx2) { int32_t t = sx1; sx1 = sx2; sx2 = t; }
+    if (sy1 > sy2) { int32_t t = sy1; sy1 = sy2; sy2 = t; }
+    for (int32_t sy = sy1; sy <= sy2; sy++) {
+        for (int32_t sx = sx1; sx <= sx2; sx++) {
+            int32_t ddx = dx + (sx - sx1), ddy = dy + (sy - sy1);
+            if (ddx < 0 || ddy < 0 || ddx >= dst->width || ddy >= dst->height) continue;
+            if (sx < 0 || sy < 0 || sx >= src->width || sy >= src->height) continue;
+            RValue* slot = &dst->items[ddx + ddy * dst->width];
+            GMLReal sum = RValue_toReal(*slot) + RValue_toReal(src->items[sx + sy * src->width]);
+            RValue_free(slot);
+            *slot = RValue_makeReal(sum);
+        }
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_ds_grid_multiply_grid_region(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_multiply_grid_region", 8, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    DsGrid* dst = dsGridGet(runner, RValue_toInt32(args[0]));
+    DsGrid* src = dsGridGet(runner, RValue_toInt32(args[1]));
+    if (dst == nullptr || src == nullptr) return RValue_makeUndefined();
+    int32_t sx1 = dsGridFloorInt(args[2]), sy1 = dsGridFloorInt(args[3]);
+    int32_t sx2 = dsGridFloorInt(args[4]), sy2 = dsGridFloorInt(args[5]);
+    int32_t dx = dsGridFloorInt(args[6]), dy = dsGridFloorInt(args[7]);
+    if (sx1 > sx2) { int32_t t = sx1; sx1 = sx2; sx2 = t; }
+    if (sy1 > sy2) { int32_t t = sy1; sy1 = sy2; sy2 = t; }
+    for (int32_t sy = sy1; sy <= sy2; sy++) {
+        for (int32_t sx = sx1; sx <= sx2; sx++) {
+            int32_t ddx = dx + (sx - sx1), ddy = dy + (sy - sy1);
+            if (ddx < 0 || ddy < 0 || ddx >= dst->width || ddy >= dst->height) continue;
+            if (sx < 0 || sy < 0 || sx >= src->width || sy >= src->height) continue;
+            RValue* slot = &dst->items[ddx + ddy * dst->width];
+            GMLReal prod = RValue_toReal(*slot) * RValue_toReal(src->items[sx + sy * src->width]);
+            RValue_free(slot);
+            *slot = RValue_makeReal(prod);
+        }
+    }
+    return RValue_makeUndefined();
+}
+
+// Loose value equality used by ds_grid_value_* searches and ds_priority_* (GameMaker
+// compares numerics with a small epsilon and matches strings/refs exactly).
+static bool dsPriorityValuesEqual(RValue a, RValue b) {
+    bool aNumeric = a.type == RVALUE_REAL || a.type == RVALUE_INT32 || a.type == RVALUE_INT64 || a.type == RVALUE_BOOL || a.type == RVALUE_ASSETREF;
+    bool bNumeric = b.type == RVALUE_REAL || b.type == RVALUE_INT32 || b.type == RVALUE_INT64 || b.type == RVALUE_BOOL || b.type == RVALUE_ASSETREF;
+    if (aNumeric && bNumeric) {
+        return GML_MATH_EPSILON > GMLReal_fabs(RValue_toReal(a) - RValue_toReal(b));
+    }
+    switch (a.type) {
+        case RVALUE_STRING:
+            return b.type == RVALUE_STRING && a.string != nullptr && b.string != nullptr && strcmp(a.string, b.string) == 0;
+        case RVALUE_ARRAY:
+            return b.type == RVALUE_ARRAY && a.array == b.array;
+#if IS_WAD17_OR_HIGHER_ENABLED
+        case RVALUE_METHOD:
+            return b.type == RVALUE_METHOD && a.method == b.method;
+#endif
+        case RVALUE_STRUCT:
+            return b.type == RVALUE_STRUCT && a.structInst == b.structInst;
+        case RVALUE_UNDEFINED:
+            return b.type == RVALUE_UNDEFINED;
+        default:
+            return false;
+    }
+}
+
+// Shared implementation for ds_grid_value_exists / ds_grid_value_x / ds_grid_value_y.
+// All three search a rectangular region for a value, scanning it row-major (top to bottom,
+// left to right) so paired value_x + value_y calls resolve to the same cell.
+static bool dsGridValueFind(Runner* runner, RValue* args, int32_t* outX, int32_t* outY) {
+    DsGrid* grid = dsGridGet(runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return false;
+    int32_t x1 = dsGridFloorInt(args[1]);
+    int32_t y1 = dsGridFloorInt(args[2]);
+    int32_t x2 = dsGridFloorInt(args[3]);
+    int32_t y2 = dsGridFloorInt(args[4]);
+    if (x1 > x2) { int32_t t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int32_t t = y1; y1 = y2; y2 = t; }
+    x1 = x1 < 0 ? 0 : x1; y1 = y1 < 0 ? 0 : y1;
+    x2 = x2 >= grid->width ? grid->width - 1 : x2;
+    y2 = y2 >= grid->height ? grid->height - 1 : y2;
+    for (int32_t y = y1; y <= y2; y++) {
+        for (int32_t x = x1; x <= x2; x++) {
+            if (dsPriorityValuesEqual(grid->items[x + y * grid->width], args[5])) {
+                if (outX != nullptr) *outX = x;
+                if (outY != nullptr) *outY = y;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static RValue builtin_ds_grid_value_exists(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_grid_value_exists", 6, RValue_makeBool(false));
+    return RValue_makeBool(dsGridValueFind(ctx->runner, args, nullptr, nullptr));
+}
+
+static RValue builtin_ds_grid_value_x(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_grid_value_x", 6, RValue_makeReal(-1));
+    int32_t x = -1;
+    if (!dsGridValueFind(ctx->runner, args, &x, nullptr)) return RValue_makeReal(-1);
+    return RValue_makeReal((GMLReal) x);
+}
+
+static RValue builtin_ds_grid_value_y(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_grid_value_y", 6, RValue_makeReal(-1));
+    int32_t y = -1;
+    if (!dsGridValueFind(ctx->runner, args, nullptr, &y)) return RValue_makeReal(-1);
+    return RValue_makeReal((GMLReal) y);
 }
 
 // ===[ DS_STACK FUNCTIONS ]===
@@ -7526,6 +7959,148 @@ static RValue builtin_array_last(VMContext* ctx, RValue* args, int32_t argCount)
     return RValue_makeIndependent(*slot);
 }
 
+// ===[ Audio Group Functions ]===
+static RValue builtin_audio_group_stop_all(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    AudioSystem* audio = ctx->runner->audioSystem;
+    if (audio == nullptr) return RValue_makeUndefined();
+    int32_t groupIndex = RValue_toInt32(args[0]);
+    audio->vtable->stopGroup(audio, groupIndex);
+    return RValue_makeUndefined();
+}
+
+// ===[ Display/Input Stubs ]===
+static RValue builtin_display_reset(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    logSemiStubbedFunction(ctx, "display_reset");
+    if (argCount >= 2) {
+        Runner* runner = ctx->runner;
+        if (runner != nullptr && runner->setVSync != nullptr) {
+            int32_t vsync = RValue_toInt32(args[1]);
+            runner->setVSync(vsync != 0);
+        }
+    }
+    return RValue_makeUndefined();
+}
+STUB_RETURN_UNDEFINED(screen_save)
+
+// ===[ Buffer Stubs ]===
+static RValue builtin_buffer_peek(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    logStubbedFunction(ctx, "buffer_peek");
+    return RValue_makeReal(0);
+}
+
+// ===[ Secure Map Functions ]===
+static void secureXorCrypt(uint8_t* data, int32_t dataLen, const char* key, int32_t keyLen) {
+    if (keyLen == 0) return;
+    repeat(dataLen, i) {
+        data[i] ^= (uint8_t) key[i % keyLen];
+    }
+}
+
+static RValue builtin_ds_map_secure_save(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_secure_save", 2, RValue_makeBool(false));
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    DsMapEntry** mapPtr = dsMapGet(runner, id);
+    if (mapPtr == nullptr) return RValue_makeBool(false);
+
+    char* filename = RValue_toString(args[1], ctx->dataWin);
+
+    uint8_t* buf = nullptr;
+    ptrdiff_t count = shlen(*mapPtr);
+    dsStreamAppendU32(&buf, 403);
+    dsStreamAppendU32(&buf, (uint32_t) count);
+    repeat(count, i) {
+        RValue key = RValue_makeString((*mapPtr)[i].key);
+        dsStreamWriteValue(&buf, key);
+        dsStreamWriteValue(&buf, (*mapPtr)[i].value);
+    }
+
+    int32_t byteLen = (int32_t) arrlen(buf);
+    char* hex = (char *)safeMalloc((size_t) byteLen * 2 + 1);
+    static const char HEX_CHARS[] = "0123456789ABCDEF";
+    repeat(byteLen, i) {
+        hex[i * 2] = HEX_CHARS[(buf[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = HEX_CHARS[buf[i] & 0xF];
+    }
+    hex[byteLen * 2] = '\0';
+    arrfree(buf);
+
+    int32_t hexLen = (int32_t) strlen(hex);
+    unsigned int b64Cap = BASE64_ENCODE_OUT_SIZE((unsigned int) hexLen);
+    char* b64 = (char *)safeMalloc((size_t) b64Cap + 1);
+    unsigned int b64Len = base64_encode((const unsigned char*) hex, (unsigned int) hexLen, b64);
+    b64[b64Len] = '\0';
+    free(hex);
+
+    int32_t filenameLen = (int32_t) strlen(filename);
+    secureXorCrypt((uint8_t*) b64, (int32_t) b64Len, filename, filenameLen);
+
+    bool ok = runner->fileSystem->vtable->writeFileBinary(runner->fileSystem, filename, (const uint8_t*) b64, (int32_t) b64Len);
+    free(b64);
+    free(filename);
+    return RValue_makeBool(ok);
+}
+
+static RValue builtin_ds_map_secure_load(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_secure_load", 2, RValue_makeBool(false));
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    DsMapEntry** mapPtr = dsMapGet(runner, id);
+    if (mapPtr == nullptr) return RValue_makeBool(false);
+
+    char* filename = RValue_toString(args[1], ctx->dataWin);
+
+    uint8_t* fileData = nullptr;
+    int32_t fileSize = 0;
+    bool readOk = runner->fileSystem->vtable->readFileBinary(runner->fileSystem, filename, &fileData, &fileSize);
+    if (!readOk || fileData == nullptr || fileSize == 0) {
+        free(filename);
+        return RValue_makeBool(false);
+    }
+
+    int32_t filenameLen = (int32_t) strlen(filename);
+    secureXorCrypt(fileData, fileSize, filename, filenameLen);
+    free(filename);
+
+    unsigned int decodedCap = BASE64_DECODE_OUT_SIZE((unsigned int) fileSize);
+    uint8_t* decoded = (uint8_t *)safeMalloc((size_t) decodedCap + 1);
+    unsigned int decodedLen = base64_decode((const char*) fileData, (unsigned int) fileSize, decoded);
+    free(fileData);
+    decoded[decodedLen] = '\0';
+
+    RValue result = dsMapReadNative(ctx, mapPtr, (const char*) decoded);
+    free(decoded);
+    return result;
+}
+
+// ===[ DS Grid Post ]===
+static RValue builtin_ds_grid_set_post(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_MOST("ds_grid_set_post", 4, RValue_makeUndefined());
+
+    DsGrid* grid = dsGridGet(ctx->runner, RValue_toInt32(args[0]));
+    if (grid == nullptr) return RValue_makeUndefined();
+    int32_t x = dsGridFloorInt(args[1]);
+    int32_t y = dsGridFloorInt(args[2]);
+
+    if (0 > x || 0 > y || x >= grid->width || y >= grid->height)
+        return RValue_makeUndefined();
+
+    RValue* slot = &grid->items[x + (y * grid->width)];
+    RValue oldValue = RValue_makeIndependent(*slot);
+    RValue newValue = RValue_makeIndependent(args[3]);
+    RValue_free(slot);
+    *slot = newValue;
+    return oldValue;
+}
+
+// ===[ Steam Achievement Stubs ]===
+STUB_RETURN_FALSE(steam_get_achievement)
+STUB_RETURN_FALSE(steam_set_achievement)
+STUB_RETURN_FALSE(steam_clear_achievement)
+STUB_RETURN_FALSE(steam_is_screenshot_requested)
+STUB_RETURN_UNDEFINED(steam_send_screenshot)
+STUB_RETURN_UNDEFINED(steam_shutdown)
+
 // ===[ COLLISION FUNCTIONS]===
 
 static RValue builtin_place_free(VMContext* ctx, RValue* args, int32_t argCount) {
@@ -7872,6 +8447,76 @@ STUB_RETURN_ZERO(steam_file_exists)
 STUB_RETURN_UNDEFINED(steam_file_write)
 STUB_RETURN_UNDEFINED(steam_file_read)
 STUB_RETURN_ZERO(steam_get_persona_name)
+STUB_RETURN_ZERO(steam_update)
+STUB_RETURN_FALSE(steam_utils_is_steam_running_on_steam_deck)
+
+// ===[ Date/Time Functions ]===
+
+static struct tm* gmDateToTm(double gmDate) {
+    double unixDays = gmDate - 25569.0;
+    time_t t = (time_t)(unixDays * 86400.0);
+    return localtime(&t);
+}
+
+static RValue builtin_date_minute_span(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("date_minute_span", 2, RValue_makeReal(0));
+    double d1 = RValue_toReal(args[0]);
+    double d2 = RValue_toReal(args[1]);
+    double diffDays = d2 - d1;
+    return RValue_makeReal(diffDays * 1440.0); // 1440 minutes per day
+}
+
+static RValue builtin_date_second_span(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("date_second_span", 2, RValue_makeReal(0));
+    double d1 = RValue_toReal(args[0]);
+    double d2 = RValue_toReal(args[1]);
+    double diffDays = d2 - d1;
+    return RValue_makeReal(diffDays * 86400.0);
+}
+
+static RValue builtin_date_time_string(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("date_time_string", 1, RValue_makeOwnedString(safeStrdup("")));
+    struct tm* tm = gmDateToTm(RValue_toReal(args[0]));
+    char buf[32];
+    strftime(buf, sizeof(buf), "%H:%M:%S", tm);
+    return RValue_makeOwnedString(safeStrdup(buf));
+}
+
+// ===[ Texture Functions ]===
+
+static RValue builtin_texture_prefetch(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("texture_prefetch", 1, RValue_makeUndefined());
+    Renderer* renderer = ctx->runner->renderer;
+    if (renderer != nullptr && renderer->vtable->prefetchTexture != nullptr) {
+        int32_t texId = RValue_toInt32(args[0]);
+        renderer->vtable->prefetchTexture(renderer, texId);
+    }
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_sprite_prefetch(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("sprite_prefetch", 1, RValue_makeUndefined());
+    DataWin* dw = ctx->dataWin;
+    Renderer* renderer = ctx->runner->renderer;
+    if (renderer == nullptr || renderer->vtable->prefetchTexture == nullptr)
+        return RValue_makeUndefined();
+
+    int32_t spriteId = RValue_toInt32(args[0]);
+    if (0 > spriteId || (uint32_t) spriteId >= dw->sprt.count) return RValue_makeUndefined();
+    Sprite* sprite = &dw->sprt.sprites[spriteId];
+
+    for (uint32_t i = 0; i < sprite->textureCount; i++) {
+        int32_t tpagIdx = sprite->tpagIndices[i];
+        if (0 > tpagIdx || (uint32_t) tpagIdx >= dw->tpag.count) continue;
+        TexturePageItem* tpag = &dw->tpag.items[tpagIdx];
+        int16_t pageId = tpag->texturePageId;
+        if (0 > pageId) continue;
+        renderer->vtable->prefetchTexture(renderer, pageId);
+    }
+    return RValue_makeUndefined();
+}
+
+STUB_RETURN_UNDEFINED(sprite_flush)
 
 // ===[ fmod extension functions ]===
 
@@ -8929,6 +9574,7 @@ static RValue builtin_ini_open(VMContext* ctx, RValue* args, int32_t argCount) {
         runner->currentIni = Ini_parse(content);
         free(content);
     } else {
+        logWarn("ini_open: '%s' not found, creating empty INI\n", path);
         runner->currentIni = Ini_parse("");
     }
 
@@ -8974,17 +9620,15 @@ static RValue builtin_ini_close(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE
     if (runner->currentIni == nullptr) {
         free(runner->currentIniPath);
         runner->currentIniPath = nullptr;
-        // No ini open = empty
         return RValue_makeOwnedString(safeStrdup(""));
     }
 
-    // Serialize the current contents.
     char* serialized = Ini_serialize(runner->currentIni, INI_SERIALIZE_DEFAULT_INITIAL_CAPACITY);
 
-    // Write back to disk only for file-backed INIs (ini_open).
     if (runner->currentIniDirty && runner->currentIniPath != nullptr) {
         FileSystem* fs = runner->fileSystem;
-        fs->vtable->writeFileText(fs, runner->currentIniPath, serialized);
+        bool ok = fs->vtable->writeFileText(fs, runner->currentIniPath, serialized);
+        if (!ok) logWarn("ini_close: writeFileText failed for '%s'\n", runner->currentIniPath);
     }
 
     // Move to cache instead of freeing
@@ -10023,6 +10667,31 @@ static RValue builtin_game_restart(VMContext* ctx, MAYBE_UNUSED RValue* args, MA
 
 static RValue builtin_game_end(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = ctx->runner;
+
+    // Fire the "End of Game" event (Other event 3) before exiting
+    Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_GAME_END);
+
+    // [glitchedcode]  the following is commented out because we expect the game to handle 
+    // this through preexisting event handlers
+    // Try to call scr_savesettings before exiting.
+    // The game's end_game() calls game_end() directly, bypassing exit_game which normally saves.
+    // ptrdiff_t idx = shgeti(ctx->codeIndexByName, "gml_Script_scr_savesettings");
+    // if (idx < 0) idx = shgeti(ctx->codeIndexByName, "scr_savesettings");
+    // if (idx >= 0) {
+    //     int32_t saveCodeId = ctx->codeIndexByName[idx].value;
+    //     if (saveCodeId >= 0 && (uint32_t) saveCodeId < runner->dataWin->code.count) {
+    //         VM_callCodeIndex(ctx, saveCodeId, nullptr, 0);
+    //     }
+    // }
+    //
+    // // Also save any open INI file
+    // if (runner->currentIni != nullptr && runner->currentIniDirty && runner->currentIniPath != nullptr) {
+    //     char* serialized = Ini_serialize(runner->currentIni, INI_SERIALIZE_DEFAULT_INITIAL_CAPACITY);
+    //     FileSystem* fs = runner->fileSystem;
+    //     fs->vtable->writeFileText(fs, runner->currentIniPath, serialized);
+    //     free(serialized);
+    // }
+
     runner->shouldExit = true;
     return RValue_makeUndefined();
 }
@@ -10505,6 +11174,25 @@ static RValue builtin_event_perform(VMContext* ctx, RValue* args, int32_t argCou
     int32_t eventSubtype = RValue_toInt32(args[1]);
 
     Runner_executeEventFromObject(runner, inst, ctx->currentCallFrame->other, inst->objectIndex, eventType, eventSubtype);
+    return RValue_makeReal(0.0);
+}
+
+static RValue builtin_event_perform_object(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("event_perform_object", 3, RValue_makeReal(0.0));
+    Runner* runner = ctx->runner;
+    int32_t objectId = RValue_toInt32(args[0]);
+    int32_t eventType = RValue_toInt32(args[1]);
+    int32_t eventSubtype = RValue_toInt32(args[2]);
+
+    if (objectId < 0 || (uint32_t) objectId >= runner->dataWin->objt.count) return RValue_makeReal(0.0);
+
+    int32_t count = (int32_t) arrlen(runner->instances);
+    for (int32_t i = 0; i < count; i++) {
+        Instance* inst = runner->instances[i];
+        if (inst != nullptr && inst->objectIndex == objectId && !inst->destroyed) {
+            Runner_executeEvent(runner, inst, eventType, eventSubtype);
+        }
+    }
     return RValue_makeReal(0.0);
 }
 
@@ -15279,14 +15967,14 @@ static RValue builtin_date_get_second(VMContext* ctx, RValue* args, int32_t argC
     return RValue_makeReal(parts.tm_sec);
 }
 
-static RValue builtin_date_second_span(VMContext* ctx, RValue* args, int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("date_second_span", 2, RValue_makeUndefined());
-    struct tm parts1, parts2;
-    if (!dateGetParts(ctx, args[0], &parts1)) return RValue_makeReal(NAN);
-    if (!dateGetParts(ctx, args[1], &parts2)) return RValue_makeReal(NAN);
-    GMLReal diff = (GMLReal)(parts2.tm_sec - parts1.tm_sec);
-    return RValue_makeReal(GMLReal_fabs(diff));
-}
+//static RValue builtin_date_second_span(VMContext* ctx, RValue* args, int32_t argCount) {
+//    REQUIRE_ARGC_AT_LEAST("date_second_span", 2, RValue_makeUndefined());
+//    struct tm parts1, parts2;
+//    if (!dateGetParts(ctx, args[0], &parts1)) return RValue_makeReal(NAN);
+//    if (!dateGetParts(ctx, args[1], &parts2)) return RValue_makeReal(NAN);
+//    GMLReal diff = (GMLReal)(parts2.tm_sec - parts1.tm_sec);
+//    return RValue_makeReal(GMLReal_fabs(diff));
+//}
 
 static RValue builtin_date_set_timezone(VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("date_set_timezone", 1, RValue_makeUndefined());
@@ -25014,6 +25702,8 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "ds_map_exists", builtin_ds_map_exists);
     VM_registerBuiltin(ctx, "ds_map_find_first", builtin_ds_map_find_first);
     VM_registerBuiltin(ctx, "ds_map_find_next", builtin_ds_map_find_next);
+    VM_registerBuiltin(ctx, "ds_map_find_last", builtin_ds_map_find_last);
+    VM_registerBuiltin(ctx, "ds_map_find_previous", builtin_ds_map_find_previous);
     VM_registerBuiltin(ctx, "ds_map_size", builtin_ds_map_size);
     VM_registerBuiltin(ctx, "ds_map_destroy", builtin_ds_map_destroy);
     VM_registerBuiltin(ctx, "ds_map_copy", builtin_ds_map_copy);
@@ -25054,6 +25744,22 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "ds_grid_copy", builtin_ds_grid_copy);
     VM_registerBuiltin(ctx, "ds_grid_read", builtin_ds_grid_read);
     VM_registerBuiltin(ctx, "ds_grid_write", builtin_ds_grid_write);
+    VM_registerBuiltin(ctx, "ds_grid_get_max", builtin_ds_grid_get_max);
+    VM_registerBuiltin(ctx, "ds_grid_get_min", builtin_ds_grid_get_min);
+    VM_registerBuiltin(ctx, "ds_grid_get_mean", builtin_ds_grid_get_mean);
+    VM_registerBuiltin(ctx, "ds_grid_get_sum", builtin_ds_grid_get_sum);
+    VM_registerBuiltin(ctx, "ds_grid_set_region", builtin_ds_grid_set_region);
+    VM_registerBuiltin(ctx, "ds_grid_clear", builtin_ds_grid_clear);
+    VM_registerBuiltin(ctx, "ds_grid_shuffle", builtin_ds_grid_shuffle);
+    VM_registerBuiltin(ctx, "ds_grid_multiply", builtin_ds_grid_multiply);
+    VM_registerBuiltin(ctx, "ds_grid_add_region", builtin_ds_grid_add_region);
+    VM_registerBuiltin(ctx, "ds_grid_multiply_region", builtin_ds_grid_multiply_region);
+    VM_registerBuiltin(ctx, "ds_grid_set_grid_region", builtin_ds_grid_set_grid_region);
+    VM_registerBuiltin(ctx, "ds_grid_add_grid_region", builtin_ds_grid_add_grid_region);
+    VM_registerBuiltin(ctx, "ds_grid_multiply_grid_region", builtin_ds_grid_multiply_grid_region);
+    VM_registerBuiltin(ctx, "ds_grid_value_exists", builtin_ds_grid_value_exists);
+    VM_registerBuiltin(ctx, "ds_grid_value_x", builtin_ds_grid_value_x);
+    VM_registerBuiltin(ctx, "ds_grid_value_y", builtin_ds_grid_value_y);
 
     // ds_stack
     VM_registerBuiltin(ctx, "ds_stack_create", builtin_ds_stack_create);
@@ -25114,6 +25820,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "array_resize", builtin_array_resize);
     VM_registerBuiltin(ctx, "array_delete", builtin_array_delete);
     VM_registerBuiltin(ctx, "array_insert", builtin_array_insert);
+    VM_registerBuiltin(ctx, "array_equals", builtin_array_equals);
     VM_registerBuiltin(ctx, "array_create", builtin_array_create);
     VM_registerBuiltin(ctx, "array_copy", builtin_array_copy);
     VM_registerBuiltin(ctx, "array_sort", builtin_array_sort);
@@ -25128,6 +25835,26 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "steam_file_write", builtin_steam_file_write);
     VM_registerBuiltin(ctx, "steam_file_read", builtin_steam_file_read);
     VM_registerBuiltin(ctx, "steam_get_persona_name", builtin_steam_get_persona_name);
+    VM_registerBuiltin(ctx, "steam_update", builtin_steam_update);
+    VM_registerBuiltin(ctx, "steam_utils_is_steam_running_on_steam_deck", builtin_steam_utils_is_steam_running_on_steam_deck);
+
+    // Date/Time
+    VM_registerBuiltin(ctx, "date_current_datetime", builtin_date_current_datetime);
+    VM_registerBuiltin(ctx, "date_get_year", builtin_date_get_year);
+    VM_registerBuiltin(ctx, "date_get_month", builtin_date_get_month);
+    VM_registerBuiltin(ctx, "date_get_day", builtin_date_get_day);
+    VM_registerBuiltin(ctx, "date_get_hour", builtin_date_get_hour);
+    VM_registerBuiltin(ctx, "date_get_minute", builtin_date_get_minute);
+    VM_registerBuiltin(ctx, "date_get_second", builtin_date_get_second);
+    VM_registerBuiltin(ctx, "date_minute_span", builtin_date_minute_span);
+    VM_registerBuiltin(ctx, "date_second_span", builtin_date_second_span);
+    VM_registerBuiltin(ctx, "date_date_string", builtin_date_date_string);
+    VM_registerBuiltin(ctx, "date_time_string", builtin_date_time_string);
+
+    // Texture
+    VM_registerBuiltin(ctx, "texture_prefetch", builtin_texture_prefetch);
+    VM_registerBuiltin(ctx, "sprite_prefetch", builtin_sprite_prefetch);
+    VM_registerBuiltin(ctx, "sprite_flush", builtin_sprite_flush);
 
     // Audio
     VM_registerBuiltin(ctx, "audio_system_is_available", builtin_audio_system_is_available);
@@ -25240,6 +25967,31 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "file_delete", builtin_file_delete);
     VM_registerBuiltin(ctx, "file_rename", builtin_file_rename);
     VM_registerBuiltin(ctx, "file_copy", builtin_file_copy);
+
+    // Audio group
+    VM_registerBuiltin(ctx, "audio_group_stop_all", builtin_audio_group_stop_all);
+
+    // Display
+    VM_registerBuiltin(ctx, "display_reset", builtin_display_reset);
+    VM_registerBuiltin(ctx, "screen_save", builtin_screen_save);
+
+    // Buffer stubs
+    VM_registerBuiltin(ctx, "buffer_peek", builtin_buffer_peek);
+
+    // Secure map
+    VM_registerBuiltin(ctx, "ds_map_secure_save", builtin_ds_map_secure_save);
+    VM_registerBuiltin(ctx, "ds_map_secure_load", builtin_ds_map_secure_load);
+
+    // DS grid post stub
+    VM_registerBuiltin(ctx, "ds_grid_set_post", builtin_ds_grid_set_post);
+
+    // Steam achievement stubs
+    VM_registerBuiltin(ctx, "steam_get_achievement", builtin_steam_get_achievement);
+    VM_registerBuiltin(ctx, "steam_set_achievement", builtin_steam_set_achievement);
+    VM_registerBuiltin(ctx, "steam_clear_achievement", builtin_steam_clear_achievement);
+    VM_registerBuiltin(ctx, "steam_is_screenshot_requested", builtin_steam_is_screenshot_requested);
+    VM_registerBuiltin(ctx, "steam_send_screenshot", builtin_steam_send_screenshot);
+    VM_registerBuiltin(ctx, "steam_shutdown", builtin_steam_shutdown);
     VM_registerBuiltin(ctx, "file_find_first", builtin_file_find_first);
     VM_registerBuiltin(ctx, "file_find_next", builtin_file_find_next);
     VM_registerBuiltin(ctx, "file_find_close", builtin_file_find_close);
@@ -25305,6 +26057,10 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "window_set_cursor", builtin_window_set_cursor);
     VM_registerBuiltin(ctx, "window_get_cursor", builtin_window_get_cursor);
 
+    // Display mouse
+    VM_registerBuiltin(ctx, "display_mouse_get_x", builtin_display_mouse_get_x);
+    VM_registerBuiltin(ctx, "display_mouse_get_y", builtin_display_mouse_get_y);
+
     // Game
     VM_registerBuiltin(ctx, "game_restart", builtin_game_restart);
     VM_registerBuiltin(ctx, "game_end", builtin_game_end);
@@ -25363,6 +26119,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "event_inherited", builtin_event_inherited);
     VM_registerBuiltin(ctx, "event_user", builtin_event_user);
     VM_registerBuiltin(ctx, "event_perform", builtin_event_perform);
+    VM_registerBuiltin(ctx, "event_perform_object", builtin_event_perform_object);
 
     // Buffer
     VM_registerBuiltin(ctx, "buffer_create", builtin_buffer_create);
@@ -25976,7 +26733,6 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "date_second_span", builtin_date_second_span);
     VM_registerBuiltin(ctx, "date_set_timezone", builtin_date_set_timezone);
     VM_registerBuiltin(ctx, "date_get_timezone", builtin_date_get_timezone);
-    VM_registerBuiltin(ctx, "date_date_string", builtin_date_date_string);
     VM_registerBuiltin(ctx, "date_datetime_string", builtin_date_datetime_string);
     if (!isGMS2) {
         VM_registerBuiltin(ctx, "action_if_variable", builtin_action_if_variable);
