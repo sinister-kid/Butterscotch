@@ -105,7 +105,7 @@ bool VitaTextures_LoadPage(int pageIdx, int* outWidth, int* outHeight) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
                 SceGxmTexture *gxm_tex = vglGetGxmTexture(GL_TEXTURE_2D);
                 vglFree(vglGetTexDataPointer(GL_TEXTURE_2D));
-                void *tex_data = vglForceAlloc(size);
+                void *tex_data = vglForceAlloc(size, GL_TRUE);
                 sceClibMemcpy(tex_data, ext_data, size);
                 sceGxmTextureInitSwizzledArbitrary(gxm_tex, tex_data, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR, width, height, 0);
                 vglOverloadTexDataPointer(GL_TEXTURE_2D, tex_data);
