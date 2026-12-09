@@ -1,10 +1,12 @@
 version: 2
 firmware: 3.60
 modules:
-  SceFios2Kernel:
+  SceLibFios2Kernel:
+    stubname: SceLibFios2Kernel
     nid: 0x10ECF2D0
     libraries:
       SceFios2Kernel:
+        stubname: SceLibFios2Kernel
         kernel: false
         nid: 0x8757B742
         functions:
@@ -43,6 +45,7 @@ modules:
           sceFiosKernelOverlayThreadIsDisabled02: 0xD6A4FDD6
           sceFiosKernelOverlayThreadSetDisabled02: 0x7F26D4DD
       SceFios2KernelForDriver:
+        stubname: SceLibFios2KernelForDriver
         kernel: true
         nid: 0x54D6B9EB
         functions:

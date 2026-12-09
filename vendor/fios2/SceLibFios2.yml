@@ -5,7 +5,7 @@ modules:
     nid: 0x00000032
     libraries:
       SceFios2:
-        stubname: SceFios2
+        stubname: SceLibFios2
         kernel: false
         nid: 0x3AD4D630
         functions:

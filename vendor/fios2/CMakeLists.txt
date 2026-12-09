@@ -12,13 +12,24 @@ project(SceLibFios2)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 add_custom_target(SceLibFios2 ALL
-        COMMAND vita-libs-gen ${CMAKE_CURRENT_SOURCE_DIR}/SceLibFios2.yml ${CMAKE_CURRENT_BINARY_DIR}/stubs
-        COMMAND vita-libs-gen ${CMAKE_CURRENT_SOURCE_DIR}/SceLibFios2Kernel.yml ${CMAKE_CURRENT_BINARY_DIR}/stubs
+        COMMAND vita-libs-gen-2 -yml="${CMAKE_CURRENT_SOURCE_DIR}/SceLibFios2.yml" -output="${CMAKE_CURRENT_BINARY_DIR}/stubs" -cmake=false
         COMMAND make -C ${CMAKE_CURRENT_BINARY_DIR}/stubs
-        COMMENT "Building stubs for SceLibFios2 and SceLibFios2Kernel"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/stubs/*.a"
+                "${CMAKE_CURRENT_SOURCE_DIR}/"
+        COMMENT "Building stubs for SceLibFios2"
 )
 
-install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/stubs/
-        DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}
-        FILES_MATCHING PATTERN "*.a"
+add_custom_target(SceLibFios2Kernel ALL
+        COMMAND vita-libs-gen-2 -yml="${CMAKE_CURRENT_SOURCE_DIR}/SceLibFios2Kernel.yml" -output="${CMAKE_CURRENT_BINARY_DIR}/stubs" -cmake=false
+        COMMAND make -C ${CMAKE_CURRENT_BINARY_DIR}/stubs
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/stubs/*.a"
+                "${CMAKE_CURRENT_SOURCE_DIR}/"
+        COMMENT "Building stubs for SceLibFios2Kernel"
 )
+
+#install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/stubs/
+#        DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}
+#        FILES_MATCHING PATTERN "*.a"
+#)

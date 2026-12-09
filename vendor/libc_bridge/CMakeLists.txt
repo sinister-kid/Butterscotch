@@ -12,12 +12,15 @@ project(SceLibcBridge)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 add_custom_target(SceLibcBridge ALL
-        COMMAND vita-libs-gen ${CMAKE_CURRENT_SOURCE_DIR}/nids.yml ${CMAKE_CURRENT_BINARY_DIR}/stubs
+        COMMAND vita-libs-gen-2 -yml="${CMAKE_CURRENT_SOURCE_DIR}/nids.yml" -output="${CMAKE_CURRENT_BINARY_DIR}/stubs" -cmake=false
         COMMAND make -C ${CMAKE_CURRENT_BINARY_DIR}/stubs
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/stubs/*.a"
+                "${CMAKE_CURRENT_SOURCE_DIR}/"
         COMMENT "Building stubs for SceLibcBridge"
 )
 
-install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/stubs/
-        DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}
-        FILES_MATCHING PATTERN "*.a"
-)
+#install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/stubs/
+#        DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
+#        FILES_MATCHING PATTERN "*.a"
+#)

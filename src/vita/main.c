@@ -11,6 +11,8 @@
 #include <SDL3/SDL_main.h>
 #endif
 
+unsigned int sceLibcHeapSize = 10 * 1024 * 1024;
+
 int main(int argc, char* argv[]) {
     (void)argc;
     setbuf(stderr, NULL);
@@ -25,7 +27,9 @@ int main(int argc, char* argv[]) {
     vglSetShaderCachePath("ux0:data/butterscotch/shader_cache");
     vglInitWithCustomThreshold(0, 960, 544, 8 * 1024 * 1024, 0, 0, 0, SCE_GXM_MULTISAMPLE_NONE);
 
+#ifndef USE_VGL_SCE
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+#endif
 
     CommandLineArgs args = {0};
 
