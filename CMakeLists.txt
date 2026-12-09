@@ -13,7 +13,9 @@ if(PLATFORM STREQUAL "vita")
       endif()
     endif()
 
-    set(BACKEND "sdl2")
+    if(NOT DEFINED BACKEND)
+        set(BACKEND "sdl2")
+    endif()
 
 elseif(PLATFORM STREQUAL "switch")
     if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
@@ -371,6 +373,11 @@ add_library(bzip2 STATIC
 target_include_directories(bzip2 PUBLIC vendor/bzip2)
 target_compile_options(bzip2 PRIVATE -w)
 
+add_subdirectory(vendor/libc_bridge)
+target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/libc_bridge/include)
+add_subdirectory(vendor/fios2)
+target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/fios2/include)
+
 # miniz 3.1.2 (https://github.com/richgel999/miniz, tag 3.1.2, commit 77d0dce86277).
 # All files vendored byte-for-byte from that tag except:
 #  - miniz_export.h, which upstream generates during its own CMake configure; this
@@ -588,6 +595,35 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         add_compile_definitions(USE_APPKIT)
         target_compile_definitions(butterscotch PRIVATE GL_SILENCE_DEPRECATION)
         set(BACKEND_LIBRARIES "-framework Cocoa" "-framework GameController")
+    elseif(BACKEND STREQUAL "vgl_sce")
+        add_compile_definitions(USE_VGL_SCE)
+        target_sources(butterscotch PRIVATE vendor/vita_dialog/dialog.c)
+        target_include_directories(butterscotch PUBLIC vendor/vita_dialog)
+        set(BACKEND_LIBRARIES
+            vitaGL
+            vitashark
+            mathneon
+            SceShaccCg_stub
+            SceKernelDmacMgr_stub
+            SceShaccCgExt
+            taihen_stub
+            SceIme_stub
+            SceGxm_stub
+            SceDisplay_stub
+            SceCtrl_stub
+            SceAppMgr_stub
+            SceAppUtil_stub
+            SceAudio_stub
+            SceAudioIn_stub
+            SceSysmodule_stub
+            SceIofilemgr_stub
+            SceCommonDialog_stub
+            SceTouch_stub
+            SceHid_stub
+            SceMotion_stub
+            ScePower_stub
+            SceProcessmgr_stub
+        )
     elseif(BACKEND STREQUAL "noop")
         if(NOT ENABLE_NOOP_RENDERER)
             message(FATAL_ERROR "BACKEND=noop requires ENABLE_NOOP_RENDERER=ON")
