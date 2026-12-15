@@ -8,19 +8,24 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     endif()
 endif()
 
-project(SceLibcBridge)
+project(SceLibcBridge C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-add_custom_target(SceLibcBridge ALL
-        COMMAND vita-libs-gen-2 -yml="${CMAKE_CURRENT_SOURCE_DIR}/nids.yml" -output="${CMAKE_CURRENT_BINARY_DIR}/stubs" -cmake=false
-        COMMAND make -C ${CMAKE_CURRENT_BINARY_DIR}/stubs
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_BINARY_DIR}/stubs/*.a"
-                "${CMAKE_CURRENT_SOURCE_DIR}/"
-        COMMENT "Building stubs for SceLibcBridge"
+set(LIBC_BRIDGE_LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}/lib")
+file(MAKE_DIRECTORY "${LIBC_BRIDGE_LIB_DIR}")
+
+add_custom_target(SceLibcBridge_gen ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/stubs"
+    COMMAND vita-libs-gen-2 -yml="${CMAKE_CURRENT_SOURCE_DIR}/nids.yml" -output="${CMAKE_CURRENT_BINARY_DIR}/stubs" -cmake=false
+    COMMAND make -C "${CMAKE_CURRENT_BINARY_DIR}/stubs"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_BINARY_DIR}/stubs/libSceLibcBridge_stub.a"
+        "${LIBC_BRIDGE_LIB_DIR}/libSceLibcBridge_stub.a"
+    COMMENT "Building stubs for SceLibcBridge"
 )
 
-#install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/stubs/
-#        DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
-#        FILES_MATCHING PATTERN "*.a"
-#)
+add_library(libc_bridge_stubs INTERFACE)
+add_dependencies(libc_bridge_stubs SceLibcBridge_gen)
+target_include_directories(libc_bridge_stubs BEFORE INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_directories(libc_bridge_stubs BEFORE INTERFACE "${LIBC_BRIDGE_LIB_DIR}")
+target_link_libraries(libc_bridge_stubs INTERFACE SceLibcBridge_stub)
