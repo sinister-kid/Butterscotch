@@ -373,14 +373,11 @@ add_library(bzip2 STATIC
 target_include_directories(bzip2 PUBLIC vendor/bzip2)
 target_compile_options(bzip2 PRIVATE -w)
 
-add_subdirectory(vendor/libc_bridge)
-target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/libc_bridge/include)
-add_subdirectory(vendor/fios2)
-target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/fios2/include)
-target_link_directories(butterscotch BEFORE PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/vendor/fios2"
-    "${CMAKE_CURRENT_BINARY_DIR}/vendor/libc_bridge"
-)
+if(PLATFORM STREQUAL "vita")
+    add_subdirectory(vendor/libc_bridge)
+    add_subdirectory(vendor/fios2)
+    target_link_libraries(butterscotch PRIVATE libc_bridge_stubs fios2_stubs)
+endif()
 
 # miniz 3.1.2 (https://github.com/richgel999/miniz, tag 3.1.2, commit 77d0dce86277).
 # All files vendored byte-for-byte from that tag except:
