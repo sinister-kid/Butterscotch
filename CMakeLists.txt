@@ -377,6 +377,10 @@ add_subdirectory(vendor/libc_bridge)
 target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/libc_bridge/include)
 add_subdirectory(vendor/fios2)
 target_include_directories(butterscotch BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vendor/fios2/include)
+target_link_directories(butterscotch BEFORE PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/vendor/fios2"
+    "${CMAKE_CURRENT_BINARY_DIR}/vendor/libc_bridge"
+)
 
 # miniz 3.1.2 (https://github.com/richgel999/miniz, tag 3.1.2, commit 77d0dce86277).
 # All files vendored byte-for-byte from that tag except:
